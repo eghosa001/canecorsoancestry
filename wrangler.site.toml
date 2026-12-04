@@ -10,6 +10,8 @@ custom_domain = true
 
 [observability]
 enabled = true
+# Sample requests to preserve the shared account observability allowance.
+head_sampling_rate = 0.05
 
 [vars]
 ORIGIN_URL = "http://127.0.0.1:18080"
