@@ -1,0 +1,72 @@
+name: Direct tunnel cutover preflight
+on:
+  push:
+    branches: [diagnose/cloudflare-account-usage]
+    paths: [.github/workflows/direct-cutover-preflight.yml]
+permissions:
+  contents: read
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CF_ACCOUNT: 19a03bec57c0277e01e1e70e241576af
+    steps:
+      - name: Verify exact DNS and Worker ownership, and categorize authentication traffic
+        run: |
+          python3 - <<'PY'
+          import os,json,urllib.request,urllib.parse,urllib.error,collections
+          token=os.environ["CF_TOKEN"]
+          account=os.environ["CF_ACCOUNT"]
+          host="canecorsoancestry.com"
+          candidate="cca-direct-probe."+host
+          def call(path, payload=None):
+              req=urllib.request.Request("https://api.cloudflare.com/client/v4/"+path,data=json.dumps(payload).encode() if payload is not None else None,headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Accept":"application/json"})
+              with urllib.request.urlopen(req,timeout=35) as r: data=json.load(r)
+              return data
+          zones=call("zones?"+urllib.parse.urlencode({"name":host}))["result"]
+          assert len(zones)==1 and zones[0]["name"]==host
+          zone=zones[0]["id"]
+          for name in (host,candidate):
+              rows=call(f"zones/{zone}/dns_records?"+urllib.parse.urlencode({"name":name}))["result"]
+              print(name,"DNS count",len(rows),flush=True)
+              for row in rows:
+                  if row["type"] in ("A","AAAA","CNAME"):
+                      print(" type",row["type"],"proxied",row.get("proxied"),"tunnel",row.get("content","").endswith(".cfargotunnel.com"),"managed",row.get("meta",{}).get("managed_by_apps",False),flush=True)
+          domains=call(f"accounts/{account}/workers/domains?"+urllib.parse.urlencode({"hostname":host}))["result"]
+          exact=[d for d in domains if d.get("hostname")==host]
+          assert len(exact)==1 and exact[0].get("service")=="canecorsoancestry-site-edge"
+          print("Confirmed exact apex Worker custom domain; no unrelated records modified",flush=True)
+          tunnels=call(f"accounts/{account}/cfd_tunnel?per_page=100")["result"]
+          t=[t for t in tunnels if t.get("name")=="cca-oracle-direct-probe" and not t.get("deleted_at")]
+          assert len(t)==1
+          print("Direct tunnel state:",t[0].get("status"),flush=True)
+          query="""query Auth($zone: string, $filter: filter) {
+              viewer { zones(filter:{zoneTag:$zone}) {
+                httpRequestsAdaptiveGroups(limit:500, orderBy:[count_DESC], filter:$filter) {
+                  count dimensions { clientRequestPath clientRequestHTTPMethod edgeResponseStatus }
+                }
+              } }
+          }"""
+          data=call("graphql",{"query":query,"variables":{"zone":zone,"filter":{"datetime_geq":"2026-12-04T18:00:00Z","datetime_leq":"2026-12-04T18:59:59Z","clientRequestHTTPHost":host,"requestSource":"eyeball"}}})
+          if data.get("errors"):
+              print("Authentication traffic breakdown unavailable:",[e.get("extensions",{}).get("code") for e in data["errors"]],flush=True)
+          else:
+              totals=collections.Counter()
+              rows=data["data"]["viewer"]["zones"][0]["httpRequestsAdaptiveGroups"]
+              for r in rows:
+                  d=r["dimensions"]
+                  p=d["clientRequestPath"]
+                  if p.startswith(("/accounts/login/","/admin/login/")): label="login"
+                  elif p.startswith("/accounts/password_reset/"): label="password reset"
+                  elif p.startswith("/member/signup/"): label="signup"
+                  elif p.startswith("/admin/"): label="other admin"
+                  elif p.startswith("/member/"): label="other member"
+                  elif p.startswith("/accounts/"): label="other accounts"
+                  elif p.startswith("/dashboard/"): label="dashboard"
+                  else: continue
+                  totals[(label,d["clientRequestHTTPMethod"],d["edgeResponseStatus"])]+=r["count"]
+              print("Sampled top groups:",len(rows),"possibly truncated",len(rows)==500,flush=True)
+              for k,n in totals.most_common(25): print(*k,n,flush=True)
+          PY
