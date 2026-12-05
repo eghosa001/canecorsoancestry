@@ -1,0 +1,171 @@
+name: Direct Oracle production cutover
+on:
+  push:
+    branches: [fix/direct-tunnel-origin]
+    paths: [.github/workflows/direct-tunnel-cutover.yml]
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: cca-direct-tunnel-candidate
+  cancel-in-progress: false
+jobs:
+  cutover:
+    if: github.repository == 'eghosa001/canecorsoancestry' && github.ref == 'refs/heads/fix/direct-tunnel-origin'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CF_ACCOUNT: 19a03bec57c0277e01e1e70e241576af
+      DJANGO_SECRET_KEY: ${{ secrets.DJANGO_SECRET_KEY }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Validate candidate and safely switch the exact apex hostname
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, json, urllib.request, urllib.parse, urllib.error, time, hmac, hashlib, sys, fnmatch
+          account=os.environ["CF_ACCOUNT"]
+          token=os.environ["CF_TOKEN"]
+          assert token and os.environ["DJANGO_SECRET_KEY"]
+          apex="canecorsoancestry.com"
+          candidate="cca-direct-probe."+apex
+          service="canecorsoancestry-site-edge"
+          domain_api=f"accounts/{account}/workers/domains"
+          tunnel_api=f"accounts/{account}/cfd_tunnel"
+          probe=hmac.new(os.environ["DJANGO_SECRET_KEY"].encode(),b"cca-direct-tunnel-probe-v1",hashlib.sha256).hexdigest()
+          print("::add-mask::"+probe,flush=True)
+          def cf(method,path,payload=None):
+              req=urllib.request.Request("https://api.cloudflare.com/client/v4/"+path,method=method,data=json.dumps(payload).encode() if payload is not None else None,headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Accept":"application/json","User-Agent":"CCA-Direct-Cutover/1.0"})
+              try:
+                  with urllib.request.urlopen(req,timeout=25) as r: d=json.load(r)
+              except urllib.error.HTTPError as e:
+                  raise RuntimeError(f"Cloudflare {method} {path.split('?')[0].split('/')[-1]} HTTP {e.code}") from None
+              if not d.get("success"):
+                  raise RuntimeError("Cloudflare "+method+" rejected: "+str([e.get("code") for e in d.get("errors",[])]))
+              return d["result"]
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def fetch(host,path,guarded=False,method="GET",body=None,headers=None):
+              h={"User-Agent":"CCA-Direct-Cutover/1.0","Cache-Control":"no-cache"}
+              if guarded: h["X-CCA-Probe"]=probe
+              h.update(headers or {})
+              req=urllib.request.Request("https://"+host+path,headers=h,method=method,data=body)
+              try:
+                  with opener.open(req,timeout=18) as r: return r.status,r.headers,r.read(2000000)
+              except urllib.error.HTTPError as e: return e.code,e.headers,e.read(2000000)
+          def verify(host,guarded):
+              for path in ("/__edge/health","/healthz/","/","/accounts/login/","/dogs/","/kennels/","/pedigrees/","/robots.txt","/sitemap.xml","/static/core/cane-corso-head-logo-right.webp"):
+                  code,h,b=fetch(host,path,guarded)
+                  if code!=200 or h.get("X-CCA-Direct-Ingress")!="1":
+                      raise RuntimeError(f"{host} {path}: HTTP {code}; direct ingress marker absent or failure")
+                  if path=="/__edge/health":
+                      assert json.loads(b).get("transport")=="direct-tunnel"
+                  if path=="/healthz/":
+                      p=json.loads(b); assert p.get("status")=="ok" and p.get("database_backend")=="oracle-local"
+                  if path=="/accounts/login/":
+                      assert b'name="csrfmiddlewaretoken"' in b and b'name="password"' in b
+                  if path.startswith("/static/"):
+                      assert b[:4]==b"RIFF" and b[8:12]==b"WEBP"
+                  if not path.startswith("/static/"):
+                      assert "no-store" in h.get("Cache-Control","").lower()
+                  print("PASS",host,path,flush=True)
+              code,h,b=fetch(host,"/accounts/login/",guarded,method="POST",body=b"")
+              assert code==403, f"CSRF rejection expected, received HTTP {code}"
+              print("PASS CSRF rejection",host,flush=True)
+          # Do not race a Worker deployment which could reattach the apex.
+          for attempt in range(45):
+              url="https://api.github.com/repos/eghosa001/canecorsoancestry/actions/workflows/cloudflare-site-edge.yml/runs?per_page=30"
+              req=urllib.request.Request(url,headers={"Authorization":"Bearer "+os.environ["GH_TOKEN"],"Accept":"application/vnd.github+json","User-Agent":"CCA-Direct-Cutover/1.0"})
+              with urllib.request.urlopen(req,timeout=15) as r: runs=json.load(r)["workflow_runs"]
+              active=[r for r in runs if r.get("head_branch")=="main" and r.get("status")!="completed"]
+              if not active: break
+              time.sleep(5)
+          else: raise RuntimeError("Worker deployment still active; no production changes made")
+          req=urllib.request.Request("https://raw.githubusercontent.com/eghosa001/canecorsoancestry/main/.github/workflows/cloudflare-site-edge.yml",headers={"User-Agent":"CCA-Direct-Cutover/1.0"})
+          with urllib.request.urlopen(req,timeout=15) as r: guard=r.read().decode()
+          assert "needs.verify-derived-origin-secret.outputs.route_mode == 'worker'" in guard, "Deployment guard not on main"
+          zones=cf("GET","zones?"+urllib.parse.urlencode({"name":apex}))
+          assert len(zones)==1 and zones[0]["name"]==apex
+          zone=zones[0]["id"]
+          records=f"zones/{zone}/dns_records"
+          def dns(host): return cf("GET",records+"?"+urllib.parse.urlencode({"name":host,"per_page":100}))
+          def domains(): return [d for d in cf("GET",domain_api+"?"+urllib.parse.urlencode({"hostname":apex})) if d.get("hostname")==apex]
+          def web_records(): return [r for r in dns(apex) if r["type"] in ("A","AAAA","CNAME")]
+          tunnels=[t for t in cf("GET",tunnel_api+"?per_page=100") if t.get("name")=="cca-oracle-direct-probe" and not t.get("deleted_at")]
+          assert len(tunnels)==1 and tunnels[0].get("status")=="healthy"
+          tid=tunnels[0]["id"]; target=tid+".cfargotunnel.com"
+          cdns=dns(candidate)
+          assert len(cdns)==1 and cdns[0]["type"]=="CNAME" and cdns[0]["content"]==target and cdns[0]["proxied"]
+          binding=domains()
+          old=web_records()
+          if not binding:
+              assert len(old)==1 and old[0]["type"]=="CNAME" and old[0]["content"]==target and old[0]["proxied"]
+              verify(apex,False)
+              print("PASS already on direct tunnel",flush=True)
+              sys.exit(0)
+          assert len(binding)==1 and binding[0]["service"]==service and binding[0]["zone_id"]==zone
+          original=binding[0]
+          assert len(old)==1 and old[0]["type"] in ("A","AAAA") and old[0]["proxied"], "Unexpected apex DNS records"
+          old_ids={r["id"] for r in old}
+          # Existing zone route patterns must not silently intercept the apex.
+          routes=cf("GET",f"zones/{zone}/workers/routes")
+          for route in routes:
+              pattern=route.get("pattern","").split("://")[-1].split("/")[0]
+              if fnmatch.fnmatchcase(apex,pattern) and route.get("script"):
+                  raise RuntimeError("An additional Worker route matches the apex; refusing unsafe cutover")
+          cf("PUT",f"{tunnel_api}/{tid}/configurations",{"config":{"ingress":[{"hostname":candidate,"service":"http://127.0.0.1:18082"},{"hostname":apex,"service":"http://127.0.0.1:18082"},{"service":"http_status:404"}]}})
+          for attempt in range(15):
+              try:
+                  code,h,b=fetch(candidate,"/__edge/health",True)
+                  if code==200 and h.get("X-CCA-Direct-Ingress")=="1": break
+              except (OSError,urllib.error.URLError): pass
+              time.sleep(3)
+          else: raise RuntimeError("Prepared direct ingress not reachable; apex unchanged")
+          assert fetch(candidate,"/",False)[0]==404
+          verify(candidate,True)
+          print("PASS all pre-cutover gates; beginning exact apex replacement",flush=True)
+          detached=False
+          created_id=None
+          try:
+              cf("DELETE",domain_api+"/"+original["id"])
+              detached=True
+              # Detaching a Custom Domain normally removes its generated record.
+              # Only remove the exact previously observed web record if still present.
+              remaining=web_records()
+              if any(r["id"] not in old_ids for r in remaining):
+                  raise RuntimeError("Unexpected concurrent apex DNS change")
+              for r in remaining: cf("DELETE",records+"/"+r["id"])
+              new=cf("POST",records,{"type":"CNAME","name":apex,"content":target,"proxied":True,"ttl":1})
+              created_id=new["id"]
+              assert not domains()
+              live=web_records()
+              assert len(live)==1 and live[0]["type"]=="CNAME" and live[0]["content"]==target and live[0]["proxied"]
+              print("Apex Worker binding detached; proxied tunnel CNAME created",flush=True)
+              for attempt in range(18):
+                  try:
+                      code,h,b=fetch(apex,"/__edge/health")
+                      if code==200 and h.get("X-CCA-Direct-Ingress")=="1": break
+                  except (OSError,urllib.error.URLError): pass
+                  time.sleep(5)
+              else: raise RuntimeError("Apex did not converge to direct ingress")
+              verify(apex,False)
+              print("PASS PRODUCTION CUTOVER: main domain bypasses Workers; Oracle remains authoritative",flush=True)
+          except BaseException as exc:
+              print("CUTOVER FAILURE:",type(exc).__name__,str(exc)[:200],flush=True)
+              # Restore the original Worker custom domain; never delete the Worker itself.
+              try:
+                  if detached or not domains():
+                      for r in web_records():
+                          if r["type"]=="CNAME" and r["content"]==target and (created_id is None or r["id"]==created_id):
+                              cf("DELETE",records+"/"+r["id"])
+                      if not domains():
+                          cf("PUT",domain_api,{"hostname":apex,"service":service,"zone_id":zone,"zone_name":apex,"enabled":True,"previews_enabled":bool(original.get("previews_enabled",False))})
+                      assert any(d["service"]==service for d in domains())
+                      print("ROLLBACK: original Worker binding restored",flush=True)
+              except BaseException as rollback:
+                  print("CRITICAL: rollback API failed:",type(rollback).__name__,str(rollback)[:200],flush=True)
+              raise
+          PY
