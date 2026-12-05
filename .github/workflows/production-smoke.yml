@@ -79,6 +79,13 @@ jobs:
               "$PRODUCTION_BASE_URL/__edge/health" || true)"
             cat /tmp/edge-health.json 2>/dev/null || true
             if [ "$status" = "200" ]; then
+              # Direct ingress has no Worker cache namespace; its health endpoint
+              # declares the actual transport, so never wait for a skipped Worker deploy.
+              if python -c 'import json; p=json.load(open("/tmp/edge-health.json")); assert p.get("transport") == "direct-tunnel" and p.get("status") == "ok"' 2>/dev/null; then
+                echo "Direct Oracle tunnel ingress verified"
+                echo "LIVE_EDGE_CACHE_VERSION=direct-tunnel" >> "$GITHUB_ENV"
+                exit 0
+              fi
               live_version="$(python - <<'PY'
           import json
           from pathlib import Path
