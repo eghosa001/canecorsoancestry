@@ -22,9 +22,9 @@ jobs:
               headers={"Authorization":"Bearer "+token,"Accept":"application/json","Content-Type":"application/json"}
               req=urllib.request.Request("https://api.cloudflare.com/client/v4/"+path,data=json.dumps(payload).encode() if payload is not None else None,headers=headers)
               with urllib.request.urlopen(req,timeout=60) as r: return json.load(r)
-          query="""query Routes($zone: string, $host: string, $start: Time, $end: Time) {
+          query="""query Routes($zone: string, $filter: filter) {
             viewer { zones(filter:{zoneTag:$zone}) {
-              httpRequestsAdaptiveGroups(limit:1000, orderBy:[count_DESC], filter:{datetime_geq:$start,datetime_leq:$end,requestSource:"eyeball",clientRequestHTTPHost:$host}) {
+              httpRequestsAdaptiveGroups(limit:100, orderBy:[count_DESC], filter:$filter) {
                 count dimensions { clientRequestPath }
               }
             } }
@@ -49,15 +49,19 @@ jobs:
                   zones=call("zones?"+urllib.parse.urlencode({"name":host}))
                   matches=[z for z in zones.get("result",[]) if z.get("name")==host]
                   if len(matches)!=1: raise ValueError("zone unavailable")
-                  data=call("graphql",{"query":query,"variables":{"zone":matches[0]["id"],"host":host,"start":"2026-12-04T00:00:00Z","end":"2026-12-04T23:59:59Z"}})
+                  data=call("graphql",{"query":query,"variables":{"zone":matches[0]["id"],"filter":{"datetime_geq":"2026-12-04T18:00:00Z","datetime_leq":"2026-12-04T18:59:59Z","clientRequestHTTPHost":host,"requestSource":"eyeball"}}})
                   if data.get("errors"):
-                      print(host,"GraphQL query or permission error",flush=True)
+                      print(host,"GraphQL error codes", [e.get("extensions",{}).get("code","unknown") for e in data["errors"]],flush=True)
+                      for err in data["errors"]:
+                          msg=str(err.get("message",""))
+                          msg=re.sub(r"[a-fA-F0-9]{32,}", "[redacted]",msg)
+                          print(re.sub(r"https?://\S+", "[url]",msg)[:300],flush=True)
                       failures+=1
                       continue
                   rows=data["data"]["viewer"]["zones"][0]["httpRequestsAdaptiveGroups"]
                   counts=collections.Counter()
                   for row in rows: counts[category(row["dimensions"]["clientRequestPath"])]+=row["count"]
-                  print(host,"top path group count",len(rows),"partial if truncated",len(rows)==1000,flush=True)
+                  print(host,"top path group count",len(rows),"partial if truncated",len(rows)==100,flush=True)
                   for label,count in counts.most_common(): print(label,count,flush=True)
               except urllib.error.HTTPError as exc:
                   print(host,"HTTP",exc.code,flush=True);failures+=1
