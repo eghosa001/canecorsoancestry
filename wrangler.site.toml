@@ -8,6 +8,14 @@ workers_dev = true  # Keep legacy host available only for SEO redirects and heal
 pattern = "canecorsoancestry.com"
 custom_domain = true
 
+# Only fingerprinted public collectstatic files are uploaded here.
+# Missing files continue through the existing authenticated Oracle proxy.
+[assets]
+directory = "./worker_assets"
+run_worker_first = false
+html_handling = "none"
+not_found_handling = "none"
+
 [observability]
 enabled = true
 # Sample requests to preserve the shared account observability allowance.
