@@ -55,20 +55,19 @@ jobs:
       - name: Validate isolated origin credential rollout order
         run: python3 -m unittest scripts.tests.test_worker_origin_secret
 
-  verify-derived-origin-secret:
+  route-preflight:
     if: >-
       (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
       github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'pull_request' && github.event.action == 'closed' && github.event.pull_request.merged == true && github.event.pull_request.base.ref == 'main')
     needs: validate
-    runs-on: [self-hosted, linux, arm64, cca-oracle]
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
       route_mode: ${{ steps.route.outputs.mode }}
     env:
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
       CLOUDFLARE_ACCOUNT_ID: 19a03bec57c0277e01e70e241576af
-      DJANGO_SECRET_KEY: ${{ secrets.DJANGO_SECRET_KEY }}
     steps:
       - id: route
         name: Guard against reattaching a direct-tunnel production hostname
@@ -104,6 +103,20 @@ jobs:
           with open(os.environ["GITHUB_OUTPUT"],"a") as f: f.write("mode="+mode+"\n")
           print("Verified production ingress:",mode)
           PY
+
+  verify-derived-origin-secret:
+    if: >-
+      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' && github.event.action == 'closed' && github.event.pull_request.merged == true && github.event.pull_request.base.ref == 'main')
+    needs: [validate, route-preflight]
+    runs-on: [self-hosted, linux, arm64, cca-oracle]
+    timeout-minutes: 5
+    outputs:
+      route_mode: ${{ needs.route-preflight.outputs.route_mode }}
+    env:
+      DJANGO_SECRET_KEY: ${{ secrets.DJANGO_SECRET_KEY }}
+    steps:
       - name: Fail closed unless Oracle already accepts the new isolated credential
         shell: bash
         run: |
