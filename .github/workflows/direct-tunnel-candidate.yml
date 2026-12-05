@@ -114,7 +114,7 @@ jobs:
               req=urllib.request.Request("https://api.cloudflare.com/client/v4/"+path,method=method,data=json.dumps(payload).encode() if payload is not None else None,headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Accept":"application/json"})
               try:
                   with urllib.request.urlopen(req,timeout=30) as res: d=json.load(res)
-              except urllib.error.HTTPError as e: raise SystemExit(f"Cloudflare {method} API HTTP {e.code}; candidate not cut over")
+              except urllib.error.HTTPError as e: raise RuntimeError(f"Cloudflare {method} {path.split(chr(63))[0].split(chr(47))[-1]} HTTP {e.code}") from None
               if not d.get("success"): raise SystemExit("Cloudflare API rejected candidate operation, codes: "+str([e.get("code") for e in d.get("errors",[])]))
               return d["result"]
           base=f"accounts/{account}/cfd_tunnel"
@@ -122,21 +122,35 @@ jobs:
           assert len(zones)==1 and zones[0]["name"]=="canecorsoancestry.com"
           zone=zones[0]["id"]
           records=f"zones/{zone}/dns_records"
-          existing=cf("GET",records+"?"+urllib.parse.urlencode({"name":host}))
+          try:
+                  existing=cf("GET",records+"?"+urllib.parse.urlencode({"name":host}))
+              except RuntimeError as exc:
+                  if "HTTP 403" not in str(exc): raise
+                  print("BLOCK: DNS record read permission denied",flush=True)
+                  existing=None
           tunnels=[t for t in cf("GET",base+"?per_page=100") if t["name"]==name and not t.get("deleted_at")]
           assert len(tunnels)<=1
           tunnel=tunnels[0] if tunnels else cf("POST",base,{"name":name,"config_src":"cloudflare"})
           tid=tunnel["id"]
           target=tid+".cfargotunnel.com"
-          assert all(r["type"]=="CNAME" and r["content"]==target for r in existing), "Candidate DNS conflict; refusing modification"
+          assert existing is None or all(r["type"]=="CNAME" and r["content"]==target for r in existing), "Candidate DNS conflict; refusing modification"
           cf("PUT",f"{base}/{tid}/configurations",{"config":{"ingress":[{"hostname":host,"service":"http://127.0.0.1:18081"},{"service":"http_status:404"}]}})
           tunnel_token=cf("GET",f"{base}/{tid}/token")
           assert isinstance(tunnel_token,str) and tunnel_token
           print("::add-mask::"+tunnel_token)
           (work/"tunnel.token").write_text(tunnel_token)
-          if not existing:
-              cf("POST",records,{"type":"CNAME","name":host,"content":target,"proxied":True,"ttl":1})
-          print("PASS: isolated tunnel and candidate DNS configured; production domain untouched")
+          if existing is not None and not existing:
+              try:
+                  cf("POST",records,{"type":"CNAME","name":host,"content":target,"proxied":True,"ttl":1})
+              except RuntimeError as exc:
+                  if "HTTP 403" not in str(exc): raise
+                  print("BLOCK: DNS record write permission denied",flush=True)
+                  existing=None
+          (work/"dns_ready").write_text("yes" if existing is not None else "no")
+          (work/"tunnel_id").write_text(tid)
+          print("PASS: isolated tunnel configured; production domain untouched")
+          if existing is None:
+              print("Candidate DNS still requires a proxied CNAME to the new tunnel; do not modify the apex record.")
           PY
           sudo -n install -m 600 -o root -g root "$work/tunnel.token" /etc/cca/direct-probe/tunnel.token
           cat > "$work/unit" <<'UNIT'
@@ -162,6 +176,22 @@ jobs:
           sudo -n systemctl daemon-reload
           sudo -n systemctl enable --now cca-direct-probe-tunnel.service
           sudo -n systemctl is-active --quiet cca-direct-probe-tunnel.service
+          python3 - <<'PY'
+          import os, json, urllib.request, pathlib, time
+          tid=(pathlib.Path(os.environ["WORK"])/"tunnel_id").read_text()
+          req=urllib.request.Request("https://api.cloudflare.com/client/v4/accounts/"+os.environ["CF_ACCOUNT"]+"/cfd_tunnel/"+tid,headers={"Authorization":"Bearer "+os.environ["CF_TOKEN"]})
+          for attempt in range(15):
+              with urllib.request.urlopen(req, timeout=15) as r: data=json.load(r)
+              if data.get("result",{}).get("status")=="healthy":
+                  print("PASS: separate direct tunnel connector healthy")
+                  break
+              time.sleep(3)
+          else: raise SystemExit("Direct tunnel connector not yet healthy")
+          PY
+          if [[ "$(cat "$work/dns_ready")" != yes ]]; then
+            echo "::error::Cloudflare token lacks DNS permission. Isolated tunnel ready but public candidate cannot be verified."
+            exit 1
+          fi
           base=https://cca-direct-probe.canecorsoancestry.com
           for attempt in $(seq 1 20); do
             code="$(curl -sS --max-time 10 -o "$work/public-health" -w '%{http_code}' -H "X-CCA-Probe: $probe" "$base/healthz/" || true)"
