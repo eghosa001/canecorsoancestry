@@ -17,7 +17,7 @@ jobs:
         shell: bash
         run: |
           python3 - <<'PY'
-          import os, json, urllib.request, urllib.error, time, socket
+          import os, json, urllib.request, urllib.error, time, socket, datetime
           token = os.environ.get("CF_TOKEN")
           if not token:
               raise SystemExit("Existing Cloudflare token unavailable")
@@ -31,8 +31,16 @@ jobs:
             } }
           }"""
           known = {"canecorsoancestry-site-edge", "mynigeriaguide", "bellissimo-geni-cane-corso"}
+          request=urllib.request.Request("https://api.cloudflare.com/client/v4/accounts/"+os.environ["CF_ACCOUNT"]+"/cfd_tunnel?per_page=100", headers={"Authorization":"Bearer "+token,"Accept":"application/json"})
+          with urllib.request.urlopen(request, timeout=30) as res:
+              tunnels=json.load(res)["result"]
+          for t in tunnels:
+              if t.get("name")=="cca-oracle-direct-probe" and not t.get("deleted_at"):
+                  print("Direct candidate tunnel state:", t.get("status"), "DNS CNAME target:", t["id"]+".cfargotunnel.com",flush=True)
           failures = 0
-          for start, end in [("2026-12-04T00:00:00Z","2026-12-04T23:59:59Z"), ("2026-12-05T00:00:00Z","2026-12-05T00:01:00Z")]:
+          now=datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
+          start=now.replace(hour=0,minute=0,second=0)
+          for start, end in [(start.isoformat().replace("+00:00","Z"),now.isoformat().replace("+00:00","Z"))]:
               data = None
               for attempt in range(2):
                   req = urllib.request.Request("https://api.cloudflare.com/client/v4/graphql", data=json.dumps({"query":query,"variables":{"account":os.environ["CF_ACCOUNT"],"start":start,"end":end}}).encode(), headers={"Authorization":"Bearer "+token,"Accept":"application/json","Content-Type":"application/json","User-Agent":"CCA-Quota-Audit/1.0"})
