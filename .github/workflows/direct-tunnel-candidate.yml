@@ -1,0 +1,184 @@
+name: Direct Oracle tunnel candidate
+on:
+  push:
+    branches: [fix/direct-tunnel-origin]
+    paths: [.github/workflows/direct-tunnel-candidate.yml]
+permissions:
+  contents: read
+concurrency:
+  group: cca-direct-tunnel-candidate
+  cancel-in-progress: false
+jobs:
+  candidate:
+    if: github.repository == 'eghosa001/canecorsoancestry' && github.ref == 'refs/heads/fix/direct-tunnel-origin'
+    runs-on: [self-hosted, linux, arm64, cca-oracle]
+    timeout-minutes: 12
+    env:
+      CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CF_ACCOUNT: 19a03bec57c0277e01e1e70e241576af
+      DJANGO_SECRET_KEY: ${{ secrets.DJANGO_SECRET_KEY }}
+    steps:
+      - name: Provision isolated direct tunnel and verify without production cutover
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$(uname -m)" = aarch64
+          test -n "$CF_TOKEN"
+          test -n "$DJANGO_SECRET_KEY"
+          sudo -n true
+          sudo -n test -x /usr/local/bin/cca-cloudflared
+          sudo -n systemctl is-active --quiet cca-cloudflared-vpc.service
+          test "$(sudo -n cat /etc/cca/oracle-db-mode)" = local
+          curl -fsS --max-time 10 http://127.0.0.1:18080/healthz/ >/dev/null
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          export WORK="$work"
+          python3 - <<'PY'
+          import os, hmac, hashlib, pathlib
+          root=os.environ["DJANGO_SECRET_KEY"].encode()
+          edge=hmac.new(root,b"cca-origin-edge-auth-v1",hashlib.sha256).hexdigest()
+          probe=hmac.new(root,b"cca-direct-tunnel-probe-v1",hashlib.sha256).hexdigest()
+          for s in (edge,probe): print("::add-mask::"+s)
+          p=pathlib.Path(os.environ["WORK"])
+          (p/"probe").write_text(probe)
+          (p/"nginx.conf").write_text("""
+          worker_processes 1;
+          error_log stderr warn;
+          pid /tmp/nginx.pid;
+          events { worker_connections 512; }
+          http {
+            access_log off;
+            server {
+              listen 127.0.0.1:18081 default_server;
+              server_name _;
+              if ($host != cca-direct-probe.canecorsoancestry.com) { return 404; }
+              if ($http_x_cca_probe != PROBE) { return 404; }
+              if ($request_method !~ ^(GET|HEAD)$) { return 405; }
+              add_header X-Robots-Tag "noindex, nofollow, noarchive" always;
+              add_header Cache-Control "private, no-store" always;
+              add_header X-CCA-Direct-Candidate "1" always;
+              location / {
+                proxy_pass http://127.0.0.1:18080;
+                proxy_http_version 1.1;
+                proxy_set_header Host canecorsoancestry.com;
+                proxy_set_header X-Forwarded-Host canecorsoancestry.com;
+                proxy_set_header X-Forwarded-Proto https;
+                proxy_set_header X-Forwarded-For $http_cf_connecting_ip;
+                proxy_set_header X-Real-IP "";
+                proxy_set_header X-CCA-Edge 1;
+                proxy_set_header X-CCA-Origin-Secret EDGE;
+                proxy_set_header X-CCA-Probe "";
+                proxy_set_header Connection "";
+                proxy_hide_header Cache-Control;
+                proxy_hide_header X-Robots-Tag;
+                proxy_read_timeout 60s;
+              }
+            }
+          }
+          """.replace("PROBE",probe).replace("EDGE",edge))
+          PY
+          sudo -n install -d -m 700 /etc/cca/direct-probe
+          sudo -n install -m 600 -o root -g root "$work/nginx.conf" /etc/cca/direct-probe/nginx.conf
+          # The candidate is isolated from the existing production ingress.
+          sudo -n podman pull docker.io/library/nginx:stable-alpine >/dev/null
+          image="$(sudo -n podman image inspect docker.io/library/nginx:stable-alpine --format '{{index .RepoDigests 0}}')"
+          [[ "$image" == *@sha256:* ]]
+          sudo -n podman run --rm --network host --entrypoint nginx -v /etc/cca/direct-probe/nginx.conf:/etc/nginx/nginx.conf:ro,Z "$image" -t
+          if sudo -n podman container exists cca-direct-probe-nginx; then
+            sudo -n podman rm -f cca-direct-probe-nginx >/dev/null
+          fi
+          sudo -n podman run -d --name cca-direct-probe-nginx --network host --restart=unless-stopped --entrypoint nginx -v /etc/cca/direct-probe/nginx.conf:/etc/nginx/nginx.conf:ro,Z "$image" -g 'daemon off;' >/dev/null
+          probe="$(cat "$work/probe")"
+          for i in $(seq 1 10); do
+            status="$(curl -sS --max-time 5 -o /dev/null -w '%{http_code}' -H 'Host: cca-direct-probe.canecorsoancestry.com' http://127.0.0.1:18081/healthz/ || true)"
+            [[ "$status" == 404 ]] && break
+            sleep 1
+          done
+          [[ "$status" == 404 ]]
+          curl -fsS --max-time 10 -H 'Host: cca-direct-probe.canecorsoancestry.com' -H "X-CCA-Probe: $probe" http://127.0.0.1:18081/healthz/ > "$work/local-health"
+          python3 - "$work/local-health" <<'PY'
+          import json,sys
+          p=json.load(open(sys.argv[1]))
+          assert p["status"]=="ok" and p["database_backend"]=="oracle-local"
+          PY
+          echo "PASS: isolated loopback proxy, origin authentication and Oracle database"
+          python3 - <<'PY'
+          import os,json,urllib.request,urllib.parse,urllib.error,pathlib
+          account=os.environ["CF_ACCOUNT"]
+          token=os.environ["CF_TOKEN"]
+          work=pathlib.Path(os.environ["WORK"])
+          host="cca-direct-probe.canecorsoancestry.com"
+          name="cca-oracle-direct-probe"
+          def cf(method,path,payload=None):
+              req=urllib.request.Request("https://api.cloudflare.com/client/v4/"+path,method=method,data=json.dumps(payload).encode() if payload is not None else None,headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Accept":"application/json"})
+              try:
+                  with urllib.request.urlopen(req,timeout=30) as res: d=json.load(res)
+              except urllib.error.HTTPError as e: raise SystemExit(f"Cloudflare {method} API HTTP {e.code}; candidate not cut over")
+              if not d.get("success"): raise SystemExit("Cloudflare API rejected candidate operation, codes: "+str([e.get("code") for e in d.get("errors",[])]))
+              return d["result"]
+          base=f"accounts/{account}/cfd_tunnel"
+          zones=cf("GET","zones?"+urllib.parse.urlencode({"name":"canecorsoancestry.com"}))
+          assert len(zones)==1 and zones[0]["name"]=="canecorsoancestry.com"
+          zone=zones[0]["id"]
+          records=f"zones/{zone}/dns_records"
+          existing=cf("GET",records+"?"+urllib.parse.urlencode({"name":host}))
+          tunnels=[t for t in cf("GET",base+"?per_page=100") if t["name"]==name and not t.get("deleted_at")]
+          assert len(tunnels)<=1
+          tunnel=tunnels[0] if tunnels else cf("POST",base,{"name":name,"config_src":"cloudflare"})
+          tid=tunnel["id"]
+          target=tid+".cfargotunnel.com"
+          assert all(r["type"]=="CNAME" and r["content"]==target for r in existing), "Candidate DNS conflict; refusing modification"
+          cf("PUT",f"{base}/{tid}/configurations",{"config":{"ingress":[{"hostname":host,"service":"http://127.0.0.1:18081"},{"service":"http_status:404"}]}})
+          tunnel_token=cf("GET",f"{base}/{tid}/token")
+          assert isinstance(tunnel_token,str) and tunnel_token
+          print("::add-mask::"+tunnel_token)
+          (work/"tunnel.token").write_text(tunnel_token)
+          if not existing:
+              cf("POST",records,{"type":"CNAME","name":host,"content":target,"proxied":True,"ttl":1})
+          print("PASS: isolated tunnel and candidate DNS configured; production domain untouched")
+          PY
+          sudo -n install -m 600 -o root -g root "$work/tunnel.token" /etc/cca/direct-probe/tunnel.token
+          cat > "$work/unit" <<'UNIT'
+          [Unit]
+          Description=CCA isolated direct origin candidate
+          After=network-online.target
+          Wants=network-online.target
+          [Service]
+          Type=simple
+          DynamicUser=yes
+          LoadCredential=tunnel-token:/etc/cca/direct-probe/tunnel.token
+          ExecStart=/usr/local/bin/cca-cloudflared --no-autoupdate tunnel run --token-file %d/tunnel-token
+          Restart=always
+          RestartSec=5
+          ProtectSystem=strict
+          ProtectHome=yes
+          NoNewPrivileges=yes
+          PrivateTmp=yes
+          [Install]
+          WantedBy=multi-user.target
+          UNIT
+          sudo -n install -m 644 -o root -g root "$work/unit" /etc/systemd/system/cca-direct-probe-tunnel.service
+          sudo -n systemctl daemon-reload
+          sudo -n systemctl enable --now cca-direct-probe-tunnel.service
+          sudo -n systemctl is-active --quiet cca-direct-probe-tunnel.service
+          base=https://cca-direct-probe.canecorsoancestry.com
+          for attempt in $(seq 1 20); do
+            code="$(curl -sS --max-time 10 -o "$work/public-health" -w '%{http_code}' -H "X-CCA-Probe: $probe" "$base/healthz/" || true)"
+            [[ "$code" == 200 ]] && break
+            sleep 3
+          done
+          [[ "$code" == 200 ]]
+          python3 - "$work/public-health" <<'PY'
+          import json,sys
+          p=json.load(open(sys.argv[1]))
+          assert p["status"]=="ok" and p["database_backend"]=="oracle-local"
+          PY
+          test "$(curl -sS --max-time 10 -o /dev/null -w '%{http_code}' "$base/")" = 404
+          for path in / /accounts/login/ /dogs/ /pedigrees/ /robots.txt /sitemap.xml; do
+            curl -fsS --max-time 20 -H "X-CCA-Probe: $probe" -D "$work/headers" -o /dev/null "$base$path"
+            grep -qi '^x-cca-direct-candidate: 1' "$work/headers"
+            echo "PASS direct tunnel $path"
+          done
+          sudo -n systemctl is-active --quiet cca-cloudflared-vpc.service
+          echo "PASS: direct tunnel verified, private candidate guarded, existing production Worker unchanged"
