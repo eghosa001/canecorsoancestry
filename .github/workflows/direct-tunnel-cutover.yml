@@ -59,9 +59,22 @@ jobs:
               try:
                   with opener.open(req,timeout=18) as r: return r.status,r.headers,r.read(2000000)
               except urllib.error.HTTPError as e: return e.code,e.headers,e.read(2000000)
+          def stable_fetch(host,path,guarded,attempts=8):
+              last=None
+              for attempt in range(attempts):
+                  try:
+                      code,h,b=fetch(host,path,guarded)
+                      last=(code,h,b)
+                      if code==200 and h.get("X-CCA-Direct-Ingress")=="1": return last
+                      print(f"Routing convergence {host} {path}: HTTP {code}; attempt {attempt+1}",flush=True)
+                  except (OSError,urllib.error.URLError) as exc:
+                      print(f"Routing convergence {host} {path}: {type(exc).__name__}; attempt {attempt+1}",flush=True)
+                  if attempt+1<attempts: time.sleep(5)
+              if last: return last
+              raise RuntimeError(f"{host} {path} remained unreachable")
           def verify(host,guarded):
               for path in ("/__edge/health","/healthz/","/","/accounts/login/","/dogs/","/kennels/","/pedigrees/","/robots.txt","/sitemap.xml","/static/core/cane-corso-head-logo-right.webp"):
-                  code,h,b=fetch(host,path,guarded)
+                  code,h,b=stable_fetch(host,path,guarded)
                   if code!=200 or h.get("X-CCA-Direct-Ingress")!="1":
                       raise RuntimeError(f"{host} {path}: HTTP {code}; direct ingress marker absent or failure")
                   if path=="/__edge/health":
@@ -75,8 +88,12 @@ jobs:
                   if not path.startswith("/static/"):
                       assert "no-store" in h.get("Cache-Control","").lower()
                   print("PASS",host,path,flush=True)
-              code,h,b=fetch(host,"/accounts/login/",guarded,method="POST",body=b"")
-              assert code==403, f"CSRF rejection expected, received HTTP {code}"
+              for attempt in range(4):
+                  code,h,b=fetch(host,"/accounts/login/",guarded,method="POST",body=b"")
+                  if code==403 and h.get("X-CCA-Direct-Ingress")=="1": break
+                  if code not in (502,503,504,520,521,522,523,524): raise RuntimeError(f"Unexpected CSRF test result: HTTP {code}")
+                  time.sleep(5)
+              else: raise RuntimeError("CSRF rejection not confirmed")
               print("PASS CSRF rejection",host,flush=True)
           # Do not race a Worker deployment which could reattach the apex.
           for attempt in range(45):
@@ -147,13 +164,19 @@ jobs:
               live=web_records()
               assert len(live)==1 and live[0]["type"]=="CNAME" and live[0]["content"]==target and live[0]["proxied"]
               print("Apex Worker binding detached; proxied tunnel CNAME created",flush=True)
-              for attempt in range(18):
+              consecutive=0
+              for attempt in range(36):
                   try:
                       code,h,b=fetch(apex,"/__edge/health")
-                      if code==200 and h.get("X-CCA-Direct-Ingress")=="1": break
-                  except (OSError,urllib.error.URLError): pass
+                      if code==200 and h.get("X-CCA-Direct-Ingress")=="1":
+                          consecutive+=1
+                          if consecutive>=3: break
+                      else:
+                          consecutive=0
+                          print(f"Apex convergence HTTP {code}; attempt {attempt+1}",flush=True)
+                  except (OSError,urllib.error.URLError): consecutive=0
                   time.sleep(5)
-              else: raise RuntimeError("Apex did not converge to direct ingress")
+              else: raise RuntimeError("Apex did not converge to stable direct ingress")
               verify(apex,False)
               print("PASS PRODUCTION CUTOVER: main domain bypasses Workers; Oracle remains authoritative",flush=True)
           except BaseException as exc:
