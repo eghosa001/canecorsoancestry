@@ -1,0 +1,53 @@
+name: Direct tunnel external verification
+on:
+  push:
+    branches: [fix/direct-tunnel-origin]
+    paths: [.github/workflows/direct-tunnel-public-smoke.yml]
+permissions:
+  contents: read
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    env:
+      DJANGO_SECRET_KEY: ${{ secrets.DJANGO_SECRET_KEY }}
+    steps:
+      - name: Verify direct tunnel from external network without production changes
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$DJANGO_SECRET_KEY"
+          umask 077
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          probe="$(python3 -c 'import os,hmac,hashlib;print(hmac.new(os.environ["DJANGO_SECRET_KEY"].encode(),b"cca-direct-tunnel-probe-v1",hashlib.sha256).hexdigest())')"
+          echo "::add-mask::$probe"
+          host=cca-direct-probe.canecorsoancestry.com
+          base="https://$host"
+          getent ahostsv4 "$host" | head -5 || true
+          # Prefer normal DNS; query public DNS-over-HTTPS if the runner has stale negative DNS.
+          ip="$(python3 - "$host" <<'PY'
+          import json,sys,urllib.request,urllib.parse,ipaddress
+          req=urllib.request.Request("https://cloudflare-dns.com/dns-query?"+urllib.parse.urlencode({"name":sys.argv[1],"type":"A"}),headers={"accept":"application/dns-json"})
+          with urllib.request.urlopen(req,timeout=15) as r: data=json.load(r)
+          for a in data.get("Answer",[]):
+              if a.get("type")==1 and ipaddress.ip_address(a["data"]).is_global:
+                  print(a["data"]);break
+          PY
+          )"
+          extra=()
+          if [[ -n "$ip" ]]; then extra=(--resolve "$host:443:$ip"); fi
+          code="$(curl "${extra[@]}" -sS --max-time 15 -D "$work/headers" -o "$work/body" -w '%{http_code}' "$base/")"
+          echo "Unauthenticated candidate HTTP $code"
+          [[ "$code" == 404 ]]
+          grep -qi '^x-cca-direct-candidate: 1' "$work/headers"
+          for path in /healthz/ / /accounts/login/ /dogs/ /pedigrees/ /robots.txt /sitemap.xml; do
+            code="$(curl "${extra[@]}" -sS --max-time 30 -H "X-CCA-Probe: $probe" -D "$work/headers" -o "$work/body" -w '%{http_code}' "$base$path")"
+            echo "Direct candidate $path HTTP $code"
+            [[ "$code" == 200 ]]
+            grep -qi '^x-cca-direct-candidate: 1' "$work/headers"
+            if [[ "$path" == /healthz/ ]]; then
+              python3 -c 'import sys,json;p=json.load(open(sys.argv[1]));assert p["status"]=="ok" and p["database_backend"]=="oracle-local"' "$work/body"
+            fi
+          done
+          echo "PASS: guarded direct tunnel serves Oracle production data externally, without changing the apex"
