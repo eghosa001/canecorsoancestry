@@ -63,9 +63,47 @@ jobs:
     needs: validate
     runs-on: [self-hosted, linux, arm64, cca-oracle]
     timeout-minutes: 5
+    outputs:
+      route_mode: ${{ steps.route.outputs.mode }}
     env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: 19a03bec57c0277e01e70e241576af
       DJANGO_SECRET_KEY: ${{ secrets.DJANGO_SECRET_KEY }}
     steps:
+      - id: route
+        name: Guard against reattaching a direct-tunnel production hostname
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request, urllib.parse
+          account=os.environ["CLOUDFLARE_ACCOUNT_ID"]
+          token=os.environ["CLOUDFLARE_API_TOKEN"]
+          host="canecorsoancestry.com"
+          def get(path):
+              req=urllib.request.Request("https://api.cloudflare.com/client/v4/"+path,headers={"Authorization":"Bearer "+token,"Accept":"application/json"})
+              with urllib.request.urlopen(req,timeout=25) as r: p=json.load(r)
+              if not p.get("success"): raise RuntimeError("Cloudflare routing preflight failed")
+              return p["result"]
+          domains=get(f"accounts/{account}/workers/domains?"+urllib.parse.urlencode({"hostname":host}))
+          exact=[d for d in domains if d.get("hostname")==host]
+          if exact:
+              if len(exact)!=1 or exact[0].get("service")!="canecorsoancestry-site-edge":
+                  raise RuntimeError("Unexpected apex Worker binding; refusing deployment")
+              mode="worker"
+          else:
+              zones=get("zones?"+urllib.parse.urlencode({"name":host}))
+              if len(zones)!=1 or zones[0]["name"]!=host: raise RuntimeError("Unexpected DNS zone")
+              zone=zones[0]["id"]
+              tunnels=get(f"accounts/{account}/cfd_tunnel?per_page=100")
+              t=[t for t in tunnels if t.get("name")=="cca-oracle-direct-probe" and not t.get("deleted_at")]
+              records=get(f"zones/{zone}/dns_records?"+urllib.parse.urlencode({"name":host}))
+              web=[r for r in records if r["type"] in ("A","AAAA","CNAME")]
+              if len(t)!=1 or t[0].get("status")!="healthy" or len(web)!=1 or web[0]["type"]!="CNAME" or web[0]["content"]!=t[0]["id"]+".cfargotunnel.com" or not web[0]["proxied"]:
+                  raise RuntimeError("Apex routing unknown or direct tunnel unhealthy; refusing deployment")
+              mode="direct"
+          with open(os.environ["GITHUB_OUTPUT"],"a") as f: f.write("mode="+mode+"\n")
+          print("Verified production ingress:",mode)
+          PY
       - name: Fail closed unless Oracle already accepts the new isolated credential
         shell: bash
         run: |
@@ -95,9 +133,10 @@ jobs:
 
   deploy:
     if: >-
-      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+      needs.verify-derived-origin-secret.outputs.route_mode == 'worker' &&
+      ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
       github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'pull_request' && github.event.action == 'closed' && github.event.pull_request.merged == true && github.event.pull_request.base.ref == 'main')
+      (github.event_name == 'pull_request' && github.event.action == 'closed' && github.event.pull_request.merged == true && github.event.pull_request.base.ref == 'main'))
     needs: [validate, verify-derived-origin-secret]
     runs-on: ubuntu-latest
     timeout-minutes: 10
