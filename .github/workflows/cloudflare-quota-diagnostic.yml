@@ -1,0 +1,57 @@
+name: Cloudflare account quota diagnostic
+on:
+  push:
+    branches: [diagnose/cloudflare-account-usage]
+    paths: [.github/workflows/cloudflare-quota-diagnostic.yml]
+permissions:
+  contents: read
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    env:
+      CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CF_ACCOUNT: 19a03bec57c0277e01e1e70e241576af
+    steps:
+      - name: Inspect account usage without changing Cloudflare
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os, json, urllib.request, urllib.error, collections
+          token = os.environ.get("CF_TOKEN")
+          if not token:
+              raise SystemExit("Existing Cloudflare token unavailable")
+          query = """query Usage($account: string, $start: string, $end: string) {
+            viewer { accounts(filter: {accountTag: $account}) {
+              workersInvocationsAdaptive(limit: 1000, filter: {datetime_geq: $start, datetime_lt: $end}) {
+                dimensions { scriptName status }
+                sum { requests errors subrequests }
+                quantiles { cpuTimeP99 }
+              }
+            } }
+          }"""
+          known = {"canecorsoancestry-site-edge", "mynigeriaguide", "bellissimo-geni-cane-corso"}
+          for day, end in [("2026-12-03", "2026-12-04"), ("2026-12-04", "2026-12-05")]:
+              req = urllib.request.Request("https://api.cloudflare.com/client/v4/graphql", data=json.dumps({"query":query,"variables":{"account":os.environ["CF_ACCOUNT"],"start":day+"T00:00:00Z","end":end+"T00:00:00Z"}}).encode(), headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
+              try:
+                  with urllib.request.urlopen(req, timeout=25) as res:
+                      data=json.load(res)
+              except urllib.error.HTTPError as exc:
+                  raise SystemExit("Cloudflare analytics HTTP "+str(exc.code))
+              if data.get("errors"):
+                  raise SystemExit("Cloudflare analytics unavailable or token lacks analytics permission; inspect dashboard")
+              accounts=data.get("data",{}).get("viewer",{}).get("accounts",[])
+              if not accounts:
+                  raise SystemExit("No account analytics accessible")
+              rows=accounts[0]["workersInvocationsAdaptive"]
+              totals=collections.defaultdict(lambda: {"requests":0,"errors":0,"subrequests":0,"max_group_p99":0})
+              for row in rows:
+                  name=row["dimensions"]["scriptName"]
+                  label=name if name in known else "Other account Workers (combined)"
+                  for key in ("requests","errors","subrequests"):
+                      totals[label][key]+=row["sum"].get(key) or 0
+                  totals[label]["max_group_p99"]=max(totals[label]["max_group_p99"],row.get("quantiles",{}).get("cpuTimeP99") or 0)
+              print(day, "UTC; sampled analytics; rows:", len(rows))
+              for label, vals in sorted(totals.items(),key=lambda v:-v[1]["requests"]):
+                  print(label, json.dumps(vals))
+          PY
