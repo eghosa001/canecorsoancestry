@@ -39,7 +39,10 @@ jobs:
           def cf(method,path,payload=None):
               req=urllib.request.Request("https://api.cloudflare.com/client/v4/"+path,method=method,data=json.dumps(payload).encode() if payload is not None else None,headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Accept":"application/json","User-Agent":"CCA-Direct-Cutover/1.0"})
               try:
-                  with urllib.request.urlopen(req,timeout=25) as r: d=json.load(r)
+                  with urllib.request.urlopen(req,timeout=25) as r:
+                      raw=r.read()
+                      if method=="DELETE" and 200 <= r.status < 300 and not raw.strip(): return None
+                      d=json.loads(raw)
               except urllib.error.HTTPError as e:
                   raise RuntimeError(f"Cloudflare {method} {path.split('?')[0].split('/')[-1]} HTTP {e.code}") from None
               if not d.get("success"):
