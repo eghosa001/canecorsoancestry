@@ -1,0 +1,227 @@
+name: Prepare direct Oracle production ingress
+on:
+  push:
+    branches: [fix/direct-tunnel-origin]
+    paths: [.github/workflows/direct-tunnel-production-prep.yml]
+permissions:
+  contents: read
+concurrency:
+  group: cca-direct-tunnel-candidate
+  cancel-in-progress: false
+jobs:
+  prepare:
+    if: github.repository == 'eghosa001/canecorsoancestry' && github.ref == 'refs/heads/fix/direct-tunnel-origin'
+    runs-on: [self-hosted, linux, arm64, cca-oracle]
+    timeout-minutes: 8
+    env:
+      CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CF_ACCOUNT: 19a03bec57c0277e01e70e241576af
+      DJANGO_SECRET_KEY: ${{ secrets.DJANGO_SECRET_KEY }}
+    steps:
+      - name: Install durable production proxy on a separate loopback port
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$(uname -m)" = aarch64
+          sudo -n true
+          sudo -n systemctl is-active --quiet cca-cloudflared-vpc.service
+          sudo -n systemctl is-active --quiet cca-direct-probe-tunnel.service
+          test "$(sudo -n cat /etc/cca/oracle-db-mode)" = local
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          export WORK="$work"
+          python3 - <<'PY'
+          import os, pathlib, hashlib, hmac
+          root=os.environ["DJANGO_SECRET_KEY"].encode()
+          edge=hmac.new(root,b"cca-origin-edge-auth-v1",hashlib.sha256).hexdigest()
+          probe=hmac.new(root,b"cca-direct-tunnel-probe-v1",hashlib.sha256).hexdigest()
+          for s in (edge,probe): print("::add-mask::"+s)
+          p=pathlib.Path(os.environ["WORK"])
+          p.joinpath("probe").write_text(probe)
+          common="""
+              proxy_http_version 1.1;
+              proxy_set_header Host canecorsoancestry.com;
+              proxy_set_header X-Forwarded-Host canecorsoancestry.com;
+              proxy_set_header X-Forwarded-Proto https;
+              proxy_set_header X-Forwarded-For $http_cf_connecting_ip;
+              proxy_set_header X-Real-IP "";
+              proxy_set_header X-CCA-Edge 1;
+              proxy_set_header X-CCA-Origin-Secret EDGE;
+              proxy_set_header X-CCA-Probe "";
+              proxy_set_header X-CCA-Maintenance-Probe "";
+              proxy_set_header X-CCA-Storage-Probe "";
+              proxy_set_header Connection "";
+              proxy_connect_timeout 5s;
+              proxy_send_timeout 100s;
+              proxy_read_timeout 100s;
+              proxy_redirect http://127.0.0.1:18080/ https://canecorsoancestry.com/;
+          """.replace("EDGE",edge)
+          locations="""
+              location = /__edge/health {
+                default_type application/json;
+                add_header Cache-Control "private, no-store" always;
+                add_header X-CCA-Direct-Ingress "1" always;
+                return 200 '{"status":"ok","service":"direct-tunnel","transport":"direct-tunnel","cache_version":"direct-tunnel-v1"}';
+              }
+              location = /__edge/ready {
+                proxy_pass http://127.0.0.1:18080/healthz/;
+                proxy_hide_header Cache-Control;
+                add_header Cache-Control "private, no-store" always;
+                add_header X-CCA-Direct-Ingress "1" always;
+              }
+              location = /__edge/auth-ready {
+                proxy_pass http://127.0.0.1:18080/healthz/;
+                proxy_hide_header Cache-Control;
+                add_header Cache-Control "private, no-store" always;
+                add_header X-CCA-Direct-Ingress "1" always;
+              }
+              location = /__edge/warm-auth {
+                add_header Cache-Control "private, no-store" always;
+                add_header X-CCA-Direct-Ingress "1" always;
+                return 204;
+              }
+              location /static/ {
+                proxy_pass http://127.0.0.1:18080;
+                add_header X-CCA-Direct-Ingress "1" always;
+              }
+              location / {
+                proxy_pass http://127.0.0.1:18080;
+                proxy_hide_header Cache-Control;
+                proxy_hide_header Expires;
+                proxy_hide_header ETag;
+                add_header Cache-Control "private, no-store, max-age=0" always;
+                add_header X-CCA-Direct-Ingress "1" always;
+              }
+          """
+          config="""
+          worker_processes 1;
+          error_log stderr warn;
+          pid /tmp/nginx.pid;
+          events { worker_connections 512; }
+          http {
+            access_log off;
+            client_max_body_size 100m;
+            server {
+              listen 127.0.0.1:18082 default_server;
+              server_name _;
+              return 404;
+            }
+            server {
+              listen 127.0.0.1:18082;
+              server_name canecorsoancestry.com;
+          """+common+locations+"""
+            }
+            server {
+              listen 127.0.0.1:18082;
+              server_name cca-direct-probe.canecorsoancestry.com;
+              if ($http_x_cca_probe != PROBE) { return 404; }
+          """+common+locations.replace('add_header X-CCA-Direct-Ingress "1" always;', 'add_header X-CCA-Direct-Ingress "1" always;\n                add_header X-Robots-Tag "noindex, nofollow, noarchive" always;')+"""
+            }
+          }
+          """
+          p.joinpath("nginx.conf").write_text(config.replace("PROBE",probe))
+          PY
+          sudo -n install -d -m 700 /etc/cca/direct-ingress
+          sudo -n install -m 600 -o root -g root "$work/nginx.conf" /etc/cca/direct-ingress/nginx.conf
+          image="$(sudo -n podman image inspect docker.io/library/nginx:stable-alpine --format '{{index .RepoDigests 0}}')"
+          [[ "$image" == *@sha256:* ]]
+          podman_bin="$(command -v podman)"
+          sudo -n "$podman_bin" run --rm --network host --entrypoint nginx -v /etc/cca/direct-ingress/nginx.conf:/etc/nginx/nginx.conf:ro,Z "$image" -t
+          cat > "$work/unit" <<UNIT
+          [Unit]
+          Description=CCA direct public ingress proxy (loopback only)
+          After=network-online.target
+          Wants=network-online.target
+          [Service]
+          Type=simple
+          ExecStartPre=-$podman_bin rm -f cca-direct-apex-nginx
+          ExecStart=$podman_bin run --rm --name cca-direct-apex-nginx --network host --entrypoint nginx -v /etc/cca/direct-ingress/nginx.conf:/etc/nginx/nginx.conf:ro,Z $image -g "daemon off;"
+          ExecStop=$podman_bin stop -t 10 cca-direct-apex-nginx
+          Restart=always
+          RestartSec=3
+          TimeoutStopSec=20
+          [Install]
+          WantedBy=multi-user.target
+          UNIT
+          sudo -n install -m 644 -o root -g root "$work/unit" /etc/systemd/system/cca-direct-ingress.service
+          sudo -n systemctl daemon-reload
+          sudo -n systemctl enable cca-direct-ingress.service
+          sudo -n systemctl restart cca-direct-ingress.service
+          for i in $(seq 1 12); do
+            code="$(curl -sS --max-time 3 -o /dev/null -w '%{http_code}' -H 'Host: canecorsoancestry.com' http://127.0.0.1:18082/healthz/ || true)"
+            [[ "$code" == 200 ]] && break
+            sleep 2
+          done
+          [[ "$code" == 200 ]]
+          sudo -n systemctl is-active --quiet cca-direct-ingress.service
+          for path in /healthz/ /__edge/health /__edge/auth-ready / /accounts/login/ /dogs/ /pedigrees/ /robots.txt /sitemap.xml; do
+            code="$(curl -sS --max-time 25 -H 'Host: canecorsoancestry.com' -D "$work/headers" -o "$work/body" -w '%{http_code}' "http://127.0.0.1:18082$path")"
+            echo "Loopback direct production $path HTTP $code"
+            [[ "$code" == 200 ]]
+            grep -qi '^x-cca-direct-ingress: 1' "$work/headers"
+            if [[ "$path" == /healthz/ ]]; then
+              python3 -c 'import json,sys;p=json.load(open(sys.argv[1]));assert p["status"]=="ok" and p["database_backend"]=="oracle-local"' "$work/body"
+            fi
+          done
+          [[ "$(curl -sS --max-time 5 -o /dev/null -w '%{http_code}' -H 'Host: unrelated.invalid' http://127.0.0.1:18082/)" == 404 ]]
+          [[ "$(curl -sS --max-time 5 -o /dev/null -w '%{http_code}' -H 'Host: cca-direct-probe.canecorsoancestry.com' http://127.0.0.1:18082/)" == 404 ]]
+          echo "PASS: boot-enabled production proxy, exact host boundary, local health and public routes"
+          python3 - <<'PY'
+          import os,json,urllib.request,urllib.parse
+          token=os.environ["CF_TOKEN"]; account=os.environ["CF_ACCOUNT"]
+          apex="canecorsoancestry.com"; candidate="cca-direct-probe."+apex
+          def cf(method,path,payload=None):
+              req=urllib.request.Request("https://api.cloudflare.com/client/v4/"+path,method=method,data=json.dumps(payload).encode() if payload is not None else None,headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Accept":"application/json"})
+              with urllib.request.urlopen(req,timeout=30) as r: d=json.load(r)
+              if not d.get("success"): raise RuntimeError("Cloudflare candidate configuration failed")
+              return d["result"]
+          domains=cf("GET",f"accounts/{account}/workers/domains?"+urllib.parse.urlencode({"hostname":apex}))
+          exact=[d for d in domains if d.get("hostname")==apex and d.get("service")=="canecorsoancestry-site-edge"]
+          assert len(exact)==1, "Apex not on expected Worker; refusing preparation"
+          base=f"accounts/{account}/cfd_tunnel"
+          t=[t for t in cf("GET",base+"?per_page=100") if t.get("name")=="cca-oracle-direct-probe" and not t.get("deleted_at")]
+          assert len(t)==1 and t[0].get("status")=="healthy"
+          cf("PUT",f"{base}/{t[0]['id']}/configurations",{"config":{"ingress":[{"hostname":candidate,"service":"http://127.0.0.1:18082"},{"hostname":apex,"service":"http://127.0.0.1:18082"},{"service":"http_status:404"}]}})
+          print("PASS: production and guarded candidate ingress configured; apex DNS and Worker binding unchanged")
+          PY
+      - name: External candidate verifies the actual production proxy
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          probe="$(python3 -c 'import os,hmac,hashlib;print(hmac.new(os.environ["DJANGO_SECRET_KEY"].encode(),b"cca-direct-tunnel-probe-v1",hashlib.sha256).hexdigest())')"
+          echo "::add-mask::$probe"
+          host=cca-direct-probe.canecorsoancestry.com
+          ip="$(python3 - "$host" <<'PY'
+          import json,sys,urllib.request,urllib.parse,ipaddress
+          req=urllib.request.Request("https://cloudflare-dns.com/dns-query?"+urllib.parse.urlencode({"name":sys.argv[1],"type":"A"}),headers={"accept":"application/dns-json"})
+          with urllib.request.urlopen(req,timeout=15) as r: data=json.load(r)
+          for a in data.get("Answer",[]):
+              if a.get("type")==1 and ipaddress.ip_address(a["data"]).is_global:
+                  print(a["data"]);break
+          PY
+          )"
+          extra=()
+          if [[ -n "$ip" ]]; then extra=(--resolve "$host:443:$ip"); fi
+          base="https://$host"
+          for i in $(seq 1 15); do
+            code="$(curl "${extra[@]}" -sS --max-time 15 -H "X-CCA-Probe: $probe" -D "$work/headers" -o "$work/body" -w '%{http_code}' "$base/__edge/health" || true)"
+            if [[ "$code" == 200 ]] && grep -qi '^x-cca-direct-ingress: 1' "$work/headers"; then break; fi
+            sleep 3
+          done
+          [[ "$code" == 200 ]]
+          grep -qi '^x-cca-direct-ingress: 1' "$work/headers"
+          for path in /healthz/ / /accounts/login/ /dogs/ /kennels/ /pedigrees/ /robots.txt /sitemap.xml /static/core/cane-corso-head-logo-right.webp; do
+            code="$(curl "${extra[@]}" -sS --max-time 25 -H "X-CCA-Probe: $probe" -D "$work/headers" -o "$work/body" -w '%{http_code}' "$base$path")"
+            echo "Prepared production proxy $path HTTP $code"
+            [[ "$code" == 200 ]]
+            grep -qi '^x-cca-direct-ingress: 1' "$work/headers"
+          done
+          [[ "$(curl "${extra[@]}" -sS --max-time 10 -o /dev/null -w '%{http_code}' "$base/")" == 404 ]]
+          # Confirm CSRF protection rejects an unauthenticated, tokenless POST.
+          code="$(curl "${extra[@]}" -sS --max-time 15 -H "X-CCA-Probe: $probe" -X POST -o /dev/null -w '%{http_code}' "$base/accounts/login/")"
+          [[ "$code" == 403 ]]
+          echo "PASS: actual production proxy externally verified; guarded hostname and CSRF enforced"
