@@ -123,11 +123,11 @@ jobs:
           zone=zones[0]["id"]
           records=f"zones/{zone}/dns_records"
           try:
-                  existing=cf("GET",records+"?"+urllib.parse.urlencode({"name":host}))
-              except RuntimeError as exc:
-                  if "HTTP 403" not in str(exc): raise
-                  print("BLOCK: DNS record read permission denied",flush=True)
-                  existing=None
+              existing=cf("GET",records+"?"+urllib.parse.urlencode({"name":host}))
+          except RuntimeError as exc:
+              if "HTTP 403" not in str(exc): raise
+              print("BLOCK: DNS record read permission denied",flush=True)
+              existing=None
           tunnels=[t for t in cf("GET",base+"?per_page=100") if t["name"]==name and not t.get("deleted_at")]
           assert len(tunnels)<=1
           tunnel=tunnels[0] if tunnels else cf("POST",base,{"name":name,"config_src":"cloudflare"})
