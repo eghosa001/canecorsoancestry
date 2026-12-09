@@ -25,3 +25,20 @@ class ClassicPedigreeLayoutContractTests(SimpleTestCase):
                 self.assertNotIn("cca-tree-legend", template)
                 self.assertNotIn("heritage-pedigree.js", template)
                 self.assertIn('{% include "pedigrees/_analysis_report.html" %}', template)
+
+    def test_mobile_classic_tree_keeps_horizontal_columns_and_deep_ancestry(self):
+        css = (ROOT / "core/static/core/site.css").read_text(encoding="utf-8")
+        # The abandoned single-generation navigator must not override the classic tree.
+        self.assertNotIn(".pedigree-scroll#cca-pedigree-scroll { overflow-x: hidden", css)
+        self.assertNotIn("#cca-pedigree-scroll .pedigree-board { display: block", css)
+        self.assertNotIn("#cca-pedigree-scroll .pedigree-nodes { display: grid", css)
+        start = css.index("/* Classic public and member pedigree:")
+        end = css.index("@media print", start)
+        mobile = css[start:end]
+        self.assertIn("@media screen and (max-width: 760px)", mobile)
+        self.assertIn("overflow-x: auto !important;", mobile)
+        self.assertIn("width: max-content !important;", mobile)
+        self.assertIn("height: auto !important;", mobile)
+        self.assertIn(".pedigree-page .pedigree-column:nth-child(n + 6) {\n    display: flex !important;", mobile)
+        self.assertIn("overflow: visible !important;", mobile)
+        self.assertNotIn("display: none", mobile)
