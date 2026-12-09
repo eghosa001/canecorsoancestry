@@ -300,7 +300,7 @@ class PublicThemeRegressionTests(TestCase):
         self.assertNotContains(response, 'data-theme-toggle')
         self.assertNotContains(response, 'cca-theme')
         self.assertContains(response, "Countries")
-        self.assertContains(response, "site.css?v=20261017-pairing-dashboard-v90")
+        self.assertContains(response, "site.css?v=20261209-mobile-pedigree-v1")
         self.assertContains(response, "premium-polish.css?v=20261007-interaction-v50")
 
 

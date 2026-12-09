@@ -7273,19 +7273,43 @@ html[data-theme="light"] .hero-search input {
   .cca-tree-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
   .cca-generation-picker-label { flex: 1 1 100%; justify-content: space-between; }
   .cca-generation-picker { flex: 1; max-width: none; min-width: 0; }
-  .pedigree-scroll#cca-pedigree-scroll { overflow-x: hidden !important; overflow-y: auto !important; max-height: min(70vh, 640px); scroll-snap-type: none !important; overscroll-behavior: contain; }
-  #cca-pedigree-scroll .pedigree-board { display: block !important; width: 100% !important; min-width: 0 !important; height: auto !important; min-height: 0 !important; padding: 12px !important; }
-  #cca-pedigree-scroll .pedigree-column:not([hidden]) { display: block !important; width: 100% !important; min-width: 0 !important; max-width: none !important; height: auto !important; padding: 0 !important; }
-  #cca-pedigree-scroll .pedigree-column[hidden] { display: none !important; }
-  #cca-pedigree-scroll .pedigree-column::before, #cca-pedigree-scroll .pedigree-nodes::before,
-  #cca-pedigree-scroll .pedigree-node::before, #cca-pedigree-scroll .pedigree-node::after { display: none !important; }
-  #cca-pedigree-scroll .pedigree-nodes { display: grid !important; grid-template-columns: repeat(2, minmax(0, 1fr)) !important; gap: 8px !important; height: auto !important; min-height: 0 !important; width: 100% !important; padding: 0 !important; }
-  #cca-pedigree-scroll .pedigree-node { display: flex !important; flex-direction: column; justify-content: center; width: 100% !important; min-width: 0 !important; max-width: none !important; height: auto !important; min-height: 76px !important; margin: 0 !important; padding: 10px !important; overflow-wrap: anywhere; }
-  #cca-pedigree-scroll .pedigree-node strong { white-space: normal !important; overflow-wrap: anywhere; }
-  #cca-pedigree-scroll .pedigree-column h2 { position: sticky; top: 0; z-index: 2; }
 }
-@media (max-width: 390px) {
-  #cca-pedigree-scroll .pedigree-nodes { grid-template-columns: 1fr !important; }
+
+/* Classic public and member pedigree: retain the owner's connected mobile
+   tree, with every selected generation accessible by horizontal scrolling. */
+@media screen and (max-width: 760px) {
+  .pedigree-page > .pedigree-scroll {
+    width: 100% !important;
+    margin-inline: 0 !important;
+    overflow-x: auto !important;
+    overflow-y: hidden !important;
+    max-height: none;
+  }
+  .pedigree-page .pedigree-board {
+    display: flex !important;
+    width: max-content !important;
+    min-width: max-content !important;
+    height: auto !important;
+    min-height: 780px !important;
+    align-items: stretch !important;
+  }
+  .pedigree-page .pedigree-column {
+    display: flex !important;
+    height: auto !important;
+  }
+  .pedigree-page .pedigree-column:nth-child(n + 6) {
+    display: flex !important;
+  }
+  .pedigree-page .pedigree-nodes,
+  .pedigree-page .pedigree-column:first-child .pedigree-nodes {
+    display: flex !important;
+    flex-direction: column !important;
+    height: auto !important;
+  }
+  .pedigree-page .pedigree-node {
+    flex-shrink: 0;
+    overflow: visible !important;
+  }
 }
 @media print {
   #cca-pedigree-scroll .pedigree-column[hidden] { display: block !important; }

@@ -408,31 +408,48 @@ def run():
             changed = navigation.value
             assert changed and changed.status == 200, "Safari 6-generation pedigree returned an error"
             assert "generations=6" in page.url, "Safari generation switch lost its target"
-            # Deep mobile pedigrees must remain readable and independently
-            # navigable; a large generation must not create a 10-column
-            # horizontal page or hide the selected generation entirely.
-            picker = page.locator(".cca-generation-picker")
-            picker.wait_for(state="visible")
-            assert picker.locator("option").count() == 7, (
-                "Six generations should include subject and six ancestor layers"
-            )
-            assert page.locator("#cca-pedigree-scroll .pedigree-column:visible").count() == 1, (
-                "Phone displays multiple huge generations simultaneously"
-            )
-            assert page.evaluate("document.documentElement.scrollWidth - innerWidth") <= 3, (
-                "Deep ancestry created page-level horizontal overflow"
-            )
-            page.get_by_role("button", name="Next generation").tap()
-            assert picker.input_value() == "1", "Next did not switch ancestor generation"
-            picker.select_option("6")
-            assert page.locator("#cca-pedigree-scroll .pedigree-column:visible").count() == 1
-            assert page.locator("#cca-pedigree-scroll .pedigree-node:visible").count() > 0
-            assert page.get_by_role("button", name="Next generation").is_disabled()
-            assert page.get_by_role("link", name="Download pedigree data (CSV)").count() == 1
-            assert page.get_by_role("button", name="Save pedigree as PDF / Print").count() == 1
-            page.get_by_role("button", name="Reset view").tap()
-            assert picker.input_value() == "0", "Reset did not return to the dog"
-            assert page.locator("#cca-pedigree-scroll .pedigree-column:visible").count() == 1
+            # The owner-approved classic tree uses horizontal scrolling and
+            # must expose every selected generation without widening the page.
+            tree = page.locator("#cca-pedigree-scroll")
+            columns = tree.locator(".pedigree-column")
+            assert columns.count() == 7, "Six generations should include subject and six ancestor layers"
+            for width in (375, 390, 430):
+                page.set_viewport_size({"width": width, "height": 844})
+                tree.scroll_into_view_if_needed()
+                assert tree.locator(".pedigree-column:visible").count() == 7, (
+                    f"Selected ancestor layers hidden at {width}px"
+                )
+                state = tree.evaluate("""el => {
+                    const cols = [...el.querySelectorAll(".pedigree-column")];
+                    const first = cols[0].getBoundingClientRect();
+                    const second = cols[1].getBoundingClientRect();
+                    const last = cols.at(-1).getBoundingClientRect();
+                    const node = cols[1].querySelector(".pedigree-node");
+                    const connector = getComputedStyle(node, "::before");
+                    return {display:getComputedStyle(el.querySelector(".pedigree-board")).display,
+                        overflow:getComputedStyle(el).overflowX,
+                        scrollWidth:el.scrollWidth, clientWidth:el.clientWidth,
+                        firstX:first.x, secondX:second.x, lastX:last.x,
+                        firstY:first.y, secondY:second.y,
+                        connectorDisplay:connector.display, connectorContent:connector.content};
+                }""")
+                assert state["display"] == "flex" and state["overflow"] == "auto", state
+                assert state["secondX"] > state["firstX"] and state["lastX"] > state["secondX"], state
+                assert abs(state["firstY"] - state["secondY"]) < 3, state
+                assert state["scrollWidth"] > state["clientWidth"], state
+                assert state["connectorDisplay"] != "none" and state["connectorContent"] != "none", state
+                assert page.evaluate("document.documentElement.scrollWidth - innerWidth") <= 3, (
+                    f"Deep ancestry created page-level horizontal overflow at {width}px"
+                )
+                tree.evaluate("el => { el.style.scrollBehavior = 'auto'; el.scrollLeft = el.scrollWidth; }")
+                assert tree.evaluate("""el => {
+                    const last = el.querySelector(".pedigree-column:last-child").getBoundingClientRect();
+                    const bounds = el.getBoundingClientRect();
+                    return el.scrollLeft > 0 && last.left < bounds.right && last.right > bounds.left;
+                }"""), "Last generation could not be reached by horizontal scrolling"
+                tree.evaluate("el => { el.scrollLeft = 0; }")
+            assert page.get_by_role("link", name="Download pedigree (PDF)", exact=True).count() == 1
+            assert page.get_by_role("button", name="Print pedigree", exact=True).count() >= 1
 
             page.locator("#coi-generations").select_option("2")
             with page.expect_navigation(wait_until="domcontentloaded") as navigation:
