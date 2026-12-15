@@ -149,6 +149,15 @@ async function verifyGatewayRequest(request, env, key, body) {
   return { ok: false, reason: "signature", method: wireMethod };
 }
 
+function storageUnavailable(request) {
+  const headers = { "cache-control": "private, no-store", "retry-after": "3600",
+    "x-cca-storage-mode": "archive-only" };
+  return request.method === "HEAD"
+    ? new Response(null, { status: 503, headers })
+    : Response.json({ status: "storage_unavailable", storage_mode: "archive-only" },
+      { status: 503, headers });
+}
+
 async function handleR2Gateway(request, env, url, ctx) {
   const key = safeKey(url, "/_r2/");
   if (!key) return new Response("Invalid key", { status: 400 });
@@ -175,6 +184,7 @@ async function handleR2Gateway(request, env, url, ctx) {
   if (verification.method === "GET") {
     const archived = await originalDriveArchivePhoto(key, "GET");
     if (archived) return archived;
+    if (!env.MEDIA_BUCKET) return storageUnavailable(request);
     const object = await env.MEDIA_BUCKET.get(key);
     if (!object) return new Response("Not found", {
       status: 404,
@@ -189,6 +199,7 @@ async function handleR2Gateway(request, env, url, ctx) {
   if (verification.method === "HEAD") {
     const archived = await originalDriveArchivePhoto(key, "HEAD");
     if (archived) return archived;
+    if (!env.MEDIA_BUCKET) return storageUnavailable(request);
     const object = await env.MEDIA_BUCKET.head(key);
     if (!object) return new Response(null, {
       status: 404,
@@ -201,6 +212,7 @@ async function handleR2Gateway(request, env, url, ctx) {
   }
 
   if (request.method === "PUT") {
+    if (!env.MEDIA_BUCKET) return storageUnavailable(request);
     const stored = await env.MEDIA_BUCKET.put(key, body, {
       httpMetadata: {
         contentType:
@@ -248,6 +260,7 @@ async function handleR2Gateway(request, env, url, ctx) {
   }
 
   if (request.method === "DELETE") {
+    if (!env.MEDIA_BUCKET) return storageUnavailable(request);
     await env.MEDIA_BUCKET.delete(key);
     if (isPhotoKey(key)) await invalidateDirectPhotoRenditions(env, key);
     return new Response(null, { status: 204 });
@@ -285,6 +298,8 @@ async function handleR2Ingest(request, env, url, ctx) {
       },
     );
   }
+
+  if (!env.MEDIA_BUCKET) return storageUnavailable(request);
 
   let payload;
   try {
@@ -430,6 +445,7 @@ async function handleSignedMedia(request, env, url) {
   // Restrict Drive fallback to previously-public, signed archive originals.
   const archived = await originalDriveArchivePhoto(key, request.method);
   if (archived) return archived;
+  if (!env.MEDIA_BUCKET) return storageUnavailable(request);
 
   const object = request.method === "HEAD"
     ? await env.MEDIA_BUCKET.head(key)
@@ -637,6 +653,7 @@ async function handleOptimizedDogPhoto(request, env, url, ctx) {
   // Every request above has already passed the signed URL validation.
   const archived = await originalDriveArchivePhoto(key, request.method);
   if (archived) return archived;
+  if (!env.MEDIA_BUCKET) return storageUnavailable(request);
 
   // A HEAD request must never run an image transformation.
   if (request.method === "HEAD") {
@@ -757,7 +774,7 @@ export default {
     const url = new URL(request.url);
 
     if (url.pathname === "/healthz/") {
-      return Response.json({ status: "ok", service: "r2-media" });
+      return Response.json({ status: "ok", service: "r2-media", storage_mode: env.MEDIA_BUCKET ? "r2" : "archive-only", r2_available: Boolean(env.MEDIA_BUCKET) }, { headers: { "cache-control": "no-store" } });
     }
 
     if (url.pathname.startsWith("/_r2/")) {
