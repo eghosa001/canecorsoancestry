@@ -325,3 +325,21 @@ assert.equal(readCount, 1);
 console.log("Cloudflare HEAD-to-GET R2 signature compatibility tests passed");
 
 console.log("Signed R2 dog-photo variants and privacy tests passed");
+
+
+const archiveOnly = { R2_GATEWAY_SIGNING_KEY: signingKey };
+const health = await worker.fetch(new Request("https://media.example.workers.dev/healthz/"), archiveOnly);
+assert.deepEqual(await health.json(), {status:"ok",service:"r2-media",storage_mode:"archive-only",r2_available:false});
+const unavailableHead = await worker.fetch(new Request("https://media.example.workers.dev/_r2/" + key, {method:"HEAD",headers:headHeaders}), archiveOnly);
+assert.equal(unavailableHead.status,503);
+assert.equal(await unavailableHead.text(),"");
+assert.equal(unavailableHead.headers.get("cache-control"),"private, no-store");
+const unavailableGet = await worker.fetch(new Request("https://media.example.workers.dev/_r2/" + key, {headers:{...headHeaders,"x-r2-signature":getSignature}}),archiveOnly);
+assert.equal(unavailableGet.status,503);
+const unavailableThumb = await worker.fetch(new Request(imageURL),archiveOnly,{});
+assert.equal(unavailableThumb.status,503);
+const stillDenied = await worker.fetch(new Request(imageURL.replace(signature,"bad")),archiveOnly,{});
+assert.equal(stillDenied.status,403);
+const unavailableDelete = await worker.fetch(new Request("https://media.example.workers.dev/_r2/" + key,{method:"DELETE",headers:{"x-r2-timestamp":deletedAt,"x-r2-content-sha256":emptyHex,"x-r2-signature":deleteSignature}}),archiveOnly);
+assert.equal(unavailableDelete.status,503);
+console.log("Archive-only storage mode fails closed instead of throwing HTTP 500");
